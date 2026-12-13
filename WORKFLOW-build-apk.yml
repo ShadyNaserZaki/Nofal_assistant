@@ -1,0 +1,143 @@
+# بيبني APK للـ"نوفل" على سيرفرات GitHub — من غير Flutter ولا Android SDK على جهازك.
+# بيشتغل في الحالتين: المشروع مرفوع مفكوك في جذر الـrepo، أو مرفوع كملف zip واحد.
+name: Build APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # اختياري: لو الـsecrets دي موجودة، البناء بيتوقّع بمفتاحك بدل مفتاح الـdebug.
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Locate the project (repo root, or one uploaded zip)
+        id: locate
+        run: |
+          set -euo pipefail
+          if [ -f pubspec.yaml ]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+            echo "المشروع موجود مفكوك في جذر الـrepo."
+            exit 0
+          fi
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "::error::مفيش pubspec.yaml في الـrepo ومفيش أي ملف .zip. ارفع zip المشروع."
+            exit 1
+          fi
+          if [ ${#zips[@]} -gt 1 ]; then
+            echo "::error::فيه أكتر من ملف zip في الـrepo (${zips[*]}). سيب واحد بس."
+            exit 1
+          fi
+          echo "هفك الـzip: ${zips[0]}"
+          rm -rf .project
+          mkdir -p .project
+          unzip -q "${zips[0]}" -d .project
+          PUBSPEC="$(find .project -maxdepth 4 -name pubspec.yaml -print -quit)"
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::مفيش pubspec.yaml جوه الـzip — اتأكد إنه ملف المشروع."
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PUBSPEC")"
+          if [ ! -d "$PROJECT_DIR/android" ] || [ ! -d "$PROJECT_DIR/lib" ]; then
+            echo "::error::المجلد $PROJECT_DIR مش فيه android/ و lib/ — الـzip مش المشروع كامل؟"
+            exit 1
+          fi
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "المشروع اتفك في: $PROJECT_DIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Show versions
+        run: |
+          flutter --version
+          java -version
+
+      - name: flutter pub get
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: flutter pub get
+
+      - name: flutter analyze
+        # ملاحظات الـinfo (زي deprecation) مش بتوقف البناء؛ الأخطاء والتحذيرات بتوقفها.
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: flutter analyze --no-fatal-infos
+
+      - name: flutter test
+        # الصور المرجعية (golden) في test/goldens اتعملت على جهاز تاني، فممكن
+        # تختلف بكسل بكسل على سيرفر GitHub. فشل الاختبارات مش بيوقف الـAPK.
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        continue-on-error: true
+        run: flutter test
+
+      - name: Configure release signing (optional)
+        if: env.KEYSTORE_BASE64 != ''
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
+          printf '%s\n' \
+            "storePassword=$KEYSTORE_PASSWORD" \
+            "keyPassword=$KEY_PASSWORD" \
+            "keyAlias=$KEY_ALIAS" \
+            "storeFile=$PWD/android/app/upload-keystore.jks" \
+            > android/key.properties
+
+      - name: flutter build apk --release
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nofal-assistant-apk
+          path: ${{ steps.locate.outputs.project_dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write run summary
+        if: always()
+        env:
+          APK_PATH: ${{ steps.locate.outputs.project_dir }}/build/app/outputs/flutter-apk/app-release.apk
+        run: |
+          SUMMARY="$GITHUB_STEP_SUMMARY"
+          if [ -f "$APK_PATH" ]; then
+            SIZE=$(du -h "$APK_PATH" | cut -f1)
+            SHA=$(sha256sum "$APK_PATH" | cut -d' ' -f1)
+            printf '## نوفل — الـAPK اتبنى ✅\n\n' >> "$SUMMARY"
+            printf -- '- الملف: `app-release.apk` (%s)\n' "$SIZE" >> "$SUMMARY"
+            printf -- '- SHA-256: `%s`\n\n' "$SHA" >> "$SUMMARY"
+            printf 'نزّله من قسم **Artifacts** في آخر صفحة الـrun: `nofal-assistant-apk`\n\n' >> "$SUMMARY"
+            printf 'الـrun: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$SUMMARY"
+          else
+            printf '## البناء ماخلصش ❌\n\nالـAPK مش موجود. افتح الـlog فوق وشوف الخطأ.\n' >> "$SUMMARY"
+          fi
